@@ -1,0 +1,104 @@
+name: Build Quran Caption Fast
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    env:
+      # Quran Caption source the fixes were written and checked against (3.8.82).
+      QC_REPO: zonetecde/QuranCaption
+      QC_REF: 579633796941bec7be08c13d592091fb8bd3c59e
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+
+    steps:
+      - name: Get the fast-export patch
+        uses: actions/checkout@v4
+        with:
+          path: fast
+
+      - name: Get Quran Caption source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.QC_REPO }}
+          ref: ${{ env.QC_REF }}
+          path: qc
+          lfs: true
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Apply the fast export fixes
+        shell: pwsh
+        run: python fast/fast-export/apply_fast_export.py qc
+
+      - name: Download yt-dlp
+        shell: pwsh
+        working-directory: qc
+        run: |
+          New-Item -ItemType Directory -Path src-tauri/binaries -Force | Out-Null
+          curl.exe -L -o src-tauri/binaries/yt-dlp.exe https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+
+      - name: Download ffmpeg and ffprobe
+        shell: pwsh
+        working-directory: qc
+        run: |
+          $binDir = "src-tauri/binaries"
+          curl.exe -L -o ffmpeg.7z "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+          New-Item -ItemType Directory -Path ffmpeg-extracted -Force | Out-Null
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) {
+            curl.exe -L -o 7zr.exe "https://www.7-zip.org/a/7zr.exe"
+            $sevenZip = (Resolve-Path ".\7zr.exe").Path
+          }
+          & $sevenZip x ffmpeg.7z "-offmpeg-extracted" -y
+          $rootDir = Get-ChildItem -Directory -Path ffmpeg-extracted | Select-Object -First 1
+          Copy-Item (Join-Path $rootDir.FullName "bin/ffmpeg.exe") $binDir -Force
+          Copy-Item (Join-Path $rootDir.FullName "bin/ffprobe.exe") $binDir -Force
+          Remove-Item -Recurse -Force ffmpeg-extracted, ffmpeg.7z
+          & (Join-Path $binDir "ffmpeg.exe") -hide_banner -version | Select-Object -First 1
+
+      - name: Install app dependencies
+        working-directory: qc
+        run: npm install
+
+      - name: Build the app (no installer)
+        shell: pwsh
+        working-directory: qc
+        run: |
+          '{ "bundle": { "createUpdaterArtifacts": false } }' | Set-Content -Encoding utf8 fast-config.json
+          npx tauri build --no-bundle --config fast-config.json
+
+      - name: Put the portable app together
+        shell: pwsh
+        run: |
+          $out = "Quran Caption Fast"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $exe = "qc/src-tauri/target/release/qurancaption.exe"
+          if (-not (Test-Path $exe)) {
+            Get-ChildItem qc/src-tauri/target/release -Filter *.exe | ForEach-Object { Write-Host $_.FullName }
+            throw "qurancaption.exe not found"
+          }
+          Copy-Item $exe "$out/Quran Caption Fast.exe"
+          foreach ($dir in "binaries", "resources", "python") {
+            if (Test-Path "qc/src-tauri/$dir") { Copy-Item -Recurse "qc/src-tauri/$dir" "$out/$dir" }
+          }
+          Copy-Item fast/README.md "$out/README.md"
+          Get-ChildItem -Recurse $out | Measure-Object -Property Length -Sum | ForEach-Object { "Total size: {0:N0} MB" -f ($_.Sum / 1MB) }
+
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quran-Caption-Fast-Windows
+          path: Quran Caption Fast
+          retention-days: 30
